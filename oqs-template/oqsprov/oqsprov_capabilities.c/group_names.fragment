@@ -10,4 +10,5 @@
 {%- endfor %}
 #endif
 {%- endfor %}
+    { OSSL_PARAM_END } /* Keep minimal liboqs builds ISO C compliant. */
 

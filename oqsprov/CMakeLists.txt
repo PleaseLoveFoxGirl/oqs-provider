@@ -12,7 +12,6 @@ set(PROVIDER_SOURCE_FILES
   oqsprov.c oqsprov_capabilities.c oqsprov_keys.c
   oqs_kmgmt.c oqs_sig.c oqs_kem.c
   oqs_encode_key2any.c oqs_endecoder_common.c oqs_decode_der2key.c oqsprov_bio.c
-  oqsprov.def
 )
 set(PROVIDER_HEADER_FILES
   oqs_prov.h oqs_endecoder_local.h
@@ -24,6 +23,15 @@ if(OQS_PROVIDER_BUILD_STATIC)
 endif()
 
 add_library(oqsprovider ${OQS_LIBRARY_TYPE} ${PROVIDER_SOURCE_FILES})
+if(WIN32 AND OQS_LIBRARY_TYPE STREQUAL "MODULE")
+  # A loadable provider needs exactly this entrypoint; static providers do not
+  # acquire an accidental export table from a source-list .def file.
+  target_sources(oqsprovider PRIVATE oqsprov.def)
+endif()
+if(MSVC)
+  target_compile_options(oqsprovider PRIVATE /guard:cf /sdl /utf-8)
+  target_link_options(oqsprovider PRIVATE /guard:cf /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA)
+endif()
 
 set_target_properties(oqsprovider
     PROPERTIES
@@ -80,7 +88,7 @@ if(LIBOQS_LIBRARY_TYPE STREQUAL "STATIC_LIBRARY" AND CMAKE_VERSION VERSION_GREAT
     check_linker_flag(C "-Wl,--exclude-libs,ALL" LD_SUPPORTS_EXCLUDE_LIBS)
     if(LD_SUPPORTS_EXCLUDE_LIBS)
         # For GNU linker (ld) and ELF targets.
-        target_link_options(oqsprovider PRIVATE "-Wl,--exclude-libs,liboqs")
+        target_link_options(oqsprovider PRIVATE "-Wl,--exclude-libs,ALL")
     endif()
 endif()
 

@@ -11,4 +11,5 @@
 #endif
     {%- endfor %}
 {%- endfor %}
+    { OSSL_PARAM_END } /* ISO C has no zero-sized arrays. */
 

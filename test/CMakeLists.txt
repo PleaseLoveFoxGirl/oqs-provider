@@ -165,8 +165,26 @@ set_tests_properties(oqs_evp_pkey_params
 )
 endif()
 
+add_executable(oqs_test_registration oqs_test_registration.c)
+if(WIN32)
+  set(OQS_REGISTRATION_THREAD_LIBS "")
+else()
+  find_package(Threads REQUIRED)
+  set(OQS_REGISTRATION_THREAD_LIBS Threads::Threads)
+endif()
+target_link_libraries(oqs_test_registration PRIVATE OQS::oqs ${OPENSSL_CRYPTO_LIBRARY} ${OQS_ADDL_SOCKET_LIBS} ${OQS_REGISTRATION_THREAD_LIBS} ${REQ_LIBS_T})
+add_test(
+  NAME oqs_registration
+  COMMAND oqs_test_registration "oqsprovider" "${CMAKE_CURRENT_SOURCE_DIR}/oqs.cnf"
+)
+set_tests_properties(oqs_registration PROPERTIES
+  ENVIRONMENT "OPENSSL_MODULES=${OQS_PROV_BINARY_DIR}"
+  TIMEOUT 300
+)
+
 if (OQS_PROVIDER_BUILD_STATIC)
   targets_set_static_provider(oqs_test_signatures
+    oqs_test_registration
     oqs_test_kems
     oqs_test_libctx
     oqs_test_groups

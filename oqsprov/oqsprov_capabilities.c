@@ -269,6 +269,7 @@ static const OSSL_PARAM oqs_param_group_list[][11] = {
     OQS_GROUP_ENTRY(p521_bikel5, p521_bikel5, p521_bikel5, 53),
 #endif
     ///// OQS_TEMPLATE_FRAGMENT_GROUP_NAMES_END
+    { OSSL_PARAM_END } /* Keep minimal liboqs builds ISO C compliant. */
 };
 
 typedef struct oqs_sigalg_constants_st {
@@ -658,11 +659,10 @@ int oqs_patch_codepoints() {
 static int oqs_group_capability(OSSL_CALLBACK *cb, void *arg) {
     size_t i;
 
-    for (i = 0; i < OSSL_NELEM(oqs_param_group_list); i++) {
+    for (i = 0; i < OSSL_NELEM(oqs_param_group_list)
+                && oqs_param_group_list[i][2].data != NULL; i++) {
         // do not register algorithms disabled at runtime
-        if (sk_OPENSSL_STRING_find(oqsprov_get_rt_disabled_algs(),
-                                   (char *)oqs_param_group_list[i][2].data) <
-            0) {
+        if (!oqsprov_alg_disabled(oqs_param_group_list[i][2].data)) {
             if (!cb(oqs_param_group_list[i], arg))
                 return 0;
         }
@@ -853,6 +853,7 @@ static const OSSL_PARAM oqs_param_sigalg_list[][12] = {
                      "2.16.840.1.101.3.4.3.31", 55),
 #endif
     ///// OQS_TEMPLATE_FRAGMENT_SIGALG_NAMES_END
+    { OSSL_PARAM_END } /* ISO C has no zero-sized arrays. */
 };
 
 static int oqs_sigalg_capability(OSSL_CALLBACK *cb, void *arg) {
@@ -860,12 +861,11 @@ static int oqs_sigalg_capability(OSSL_CALLBACK *cb, void *arg) {
 
     // relaxed assertion for the case that not all algorithms are enabled in
     // liboqs:
-    assert(OSSL_NELEM(oqs_param_sigalg_list) <= OSSL_NELEM(oqs_sigalg_list));
-    for (i = 0; i < OSSL_NELEM(oqs_param_sigalg_list); i++) {
+    assert(OSSL_NELEM(oqs_param_sigalg_list) <= OSSL_NELEM(oqs_sigalg_list) + 1);
+    for (i = 0; i < OSSL_NELEM(oqs_param_sigalg_list)
+                && oqs_param_sigalg_list[i][1].data != NULL; i++) {
         // do not register algorithms disabled at runtime
-        if (sk_OPENSSL_STRING_find(oqsprov_get_rt_disabled_algs(),
-                                   (char *)oqs_param_sigalg_list[i][1].data) <
-            0) {
+        if (!oqsprov_alg_disabled(oqs_param_sigalg_list[i][1].data)) {
             if (!cb(oqs_param_sigalg_list[i], arg))
                 return 0;
         }

@@ -57,7 +57,13 @@
 #define OQS_HYBRID_PKEY_PARAM_PQ_PUB_KEY "hybrid_pq_" OSSL_PKEY_PARAM_PUB_KEY
 #define OQS_HYBRID_PKEY_PARAM_PQ_PRIV_KEY "hybrid_pq_" OSSL_PKEY_PARAM_PRIV_KEY
 
-STACK_OF(OPENSSL_STRING) * oqsprov_get_rt_disabled_algs();
+/* Internal process-lifetime registry locking; no provider callback is invoked
+ * while these short critical sections are held. */
+int oqsprov_read_lock(void);
+int oqsprov_write_lock(void);
+void oqsprov_unlock(void);
+/* Returns nonzero for a disabled algorithm; fails closed on lock errors. */
+int oqsprov_alg_disabled(const char *name);
 
 /* Extras for OQS extension */
 
@@ -100,7 +106,26 @@ void oqsx_freeprovctx(PROV_OQS_CTX *ctx);
     provctx ? (((PROV_OQS_CTX *)provctx)->libctx) : NULL
 
 void oqs_sig_activate_message_api(void);
+int oqs_sig_uses_message_api(void);
 #include "oqs/oqs.h"
+
+/* liboqs after 0.14 removed these historical SNOVA identifiers. Keep the
+ * registry source-compatible without enabling any unavailable algorithm. */
+#ifndef OQS_SIG_alg_snova_SNOVA_24_5_4
+#define OQS_SIG_alg_snova_SNOVA_24_5_4 "SNOVA_24_5_4"
+#endif
+#ifndef OQS_SIG_alg_snova_SNOVA_24_5_4_esk
+#define OQS_SIG_alg_snova_SNOVA_24_5_4_esk "SNOVA_24_5_4_esk"
+#endif
+#ifndef OQS_SIG_alg_snova_SNOVA_37_17_2
+#define OQS_SIG_alg_snova_SNOVA_37_17_2 "SNOVA_37_17_2"
+#endif
+#ifndef OQS_SIG_alg_snova_SNOVA_24_5_5
+#define OQS_SIG_alg_snova_SNOVA_24_5_5 "SNOVA_24_5_5"
+#endif
+#ifndef OQS_SIG_alg_snova_SNOVA_29_6_5
+#define OQS_SIG_alg_snova_SNOVA_29_6_5 "SNOVA_29_6_5"
+#endif
 
 /* helper structure for classic key components in hybrid keys.
  * Actual tables in oqsprov_keys.c

@@ -231,59 +231,95 @@ static oqs_nid_name_t nid_names[NID_TABLE_LEN] = {
 };
 
 int oqs_set_nid(char *tlsname, int nid) {
-    int i;
+    int i, ret = 0;
+
+    if (tlsname == NULL || !oqsprov_write_lock())
+        return 0;
     for (i = 0; i < NID_TABLE_LEN; i++) {
-        if (!strcmp(nid_names[i].tlsname, tlsname)) {
+        if (strcmp(nid_names[i].tlsname, tlsname) == 0) {
             nid_names[i].nid = nid;
-            return 1;
+            ret = 1;
+            break;
         }
     }
-    return 0;
+    oqsprov_unlock();
+    return ret;
 }
 
 static int get_secbits(int nid) {
-    int i;
+    int i, ret = 0;
+
+    if (!oqsprov_read_lock())
+        return 0;
     for (i = 0; i < NID_TABLE_LEN; i++) {
-        if (nid_names[i].nid == nid)
-            return nid_names[i].secbits;
+        if (nid_names[i].nid == nid) {
+            ret = nid_names[i].secbits;
+            break;
+        }
     }
-    return 0;
+    oqsprov_unlock();
+    return ret;
 }
 
 static int get_reverseshare(int nid) {
-    int i;
+    int i, ret = 0;
+
+    if (!oqsprov_read_lock())
+        return 0;
     for (i = 0; i < NID_TABLE_LEN; i++) {
-        if (nid_names[i].nid == nid)
-            return nid_names[i].reverseshare;
+        if (nid_names[i].nid == nid) {
+            ret = nid_names[i].reverseshare;
+            break;
+        }
     }
-    return 0;
+    oqsprov_unlock();
+    return ret;
 }
 
 static int get_keytype(int nid) {
-    int i;
+    int i, ret = 0;
+
+    if (!oqsprov_read_lock())
+        return 0;
     for (i = 0; i < NID_TABLE_LEN; i++) {
-        if (nid_names[i].nid == nid)
-            return nid_names[i].keytype;
+        if (nid_names[i].nid == nid) {
+            ret = nid_names[i].keytype;
+            break;
+        }
     }
-    return 0;
+    oqsprov_unlock();
+    return ret;
 }
 
 char *get_oqsname(int nid) {
     int i;
+    char *ret = NULL;
+
+    if (!oqsprov_read_lock())
+        return NULL;
     for (i = 0; i < NID_TABLE_LEN; i++) {
-        if (nid_names[i].nid == nid)
-            return nid_names[i].oqsname;
+        if (nid_names[i].nid == nid) {
+            ret = nid_names[i].oqsname;
+            break;
+        }
     }
-    return 0;
+    oqsprov_unlock();
+    return ret;
 }
 
 static int get_oqsalg_idx(int nid) {
-    int i;
+    int i, ret = -1;
+
+    if (!oqsprov_read_lock())
+        return -1;
     for (i = 0; i < NID_TABLE_LEN; i++) {
-        if (nid_names[i].nid == nid)
-            return i;
+        if (nid_names[i].nid == nid) {
+            ret = i;
+            break;
+        }
     }
-    return -1;
+    oqsprov_unlock();
+    return ret;
 }
 
 /* Sets the index of the key components in a comp_privkey or comp_pubkey array
@@ -429,6 +465,8 @@ PROV_OQS_CTX *oqsx_newprovctx(OSSL_LIB_CTX *libctx,
 }
 
 void oqsx_freeprovctx(PROV_OQS_CTX *ctx) {
+    if (ctx == NULL)
+        return;
     OSSL_LIB_CTX_free(ctx->libctx);
     BIO_meth_free(ctx->corebiometh);
     OPENSSL_free(ctx);
@@ -995,7 +1033,12 @@ OQSX_KEY *oqsx_key_from_pkcs8(const PKCS8_PRIV_KEY_INFO *p8inf,
         plen = 0;
     } else {
         p = ASN1_STRING_get0_data(oct);
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+        /* The original input length is an int, so this conversion is bounded. */
+        plen = (int)ASN1_STRING_get_length(oct);
+#else
         plen = ASN1_STRING_length(oct);
+#endif
     }
 
     oqsx = oqsx_key_op(palg, p, plen + key_diff, KEY_OP_PRIVATE, libctx, propq);
@@ -1018,6 +1061,10 @@ OQSX_KEY *oqsx_key_new(OSSL_LIB_CTX *libctx, char *oqs_name, char *tls_name,
     if (ret == NULL)
         goto err;
 
+    /* Make partially constructed keys safe for the common destructor. */
+    ret->libctx = libctx;
+    ret->references = 1;
+    ret->keytype = primitive;
 #ifdef OQS_PROVIDER_NOATOMIC
     ret->lock = CRYPTO_THREAD_lock_new();
     ON_ERR_GOTO(!ret->lock, err);
@@ -1090,6 +1137,8 @@ OQSX_KEY *oqsx_key_new(OSSL_LIB_CTX *libctx, char *oqs_name, char *tls_name,
         }
         evp_ctx = OPENSSL_zalloc(sizeof(OQSX_EVP_CTX));
         ON_ERR_GOTO(!evp_ctx, err);
+        /* Own the partial hybrid context immediately, before init can fail. */
+        ret->oqsx_provider_ctx.oqsx_evp_ctx = evp_ctx;
 
         ret2 = (init_kex_fun[primitive - KEY_TYPE_ECP_HYB_KEM])(
             tls_name, evp_ctx, libctx);
@@ -1123,6 +1172,8 @@ OQSX_KEY *oqsx_key_new(OSSL_LIB_CTX *libctx, char *oqs_name, char *tls_name,
         }
         evp_ctx = OPENSSL_zalloc(sizeof(OQSX_EVP_CTX));
         ON_ERR_GOTO(!evp_ctx, err);
+        /* Own the partial hybrid context immediately, before init can fail. */
+        ret->oqsx_provider_ctx.oqsx_evp_ctx = evp_ctx;
 
         ret2 = oqsx_hybsig_init(bit_security, evp_ctx, libctx, tls_name);
         ON_ERR_GOTO(ret2 <= 0 || !evp_ctx->ctx, err);
@@ -1149,8 +1200,6 @@ OQSX_KEY *oqsx_key_new(OSSL_LIB_CTX *libctx, char *oqs_name, char *tls_name,
         goto err;
     }
 
-    ret->libctx = libctx;
-    ret->references = 1;
     ret->tls_name = OPENSSL_strdup(tls_name);
     ON_ERR_GOTO(!ret->tls_name, err);
     ret->bit_security = bit_security;
@@ -1167,16 +1216,13 @@ OQSX_KEY *oqsx_key_new(OSSL_LIB_CTX *libctx, char *oqs_name, char *tls_name,
 err:
     ERR_raise(ERR_LIB_USER, ERR_R_MALLOC_FAILURE);
 #ifdef OQS_PROVIDER_NOATOMIC
-    if (ret->lock)
-        CRYPTO_THREAD_lock_free(ret->lock);
-#endif
-    if (ret) {
-        OPENSSL_free(ret->tls_name);
-        OPENSSL_free(ret->propq);
-        OPENSSL_free(ret->comp_privkey);
-        OPENSSL_free(ret->comp_pubkey);
+    if (ret != NULL && ret->lock == NULL) {
+        /* Lock creation is the first fallible allocation for this object. */
+        OPENSSL_free(ret);
+        return NULL;
     }
-    OPENSSL_free(ret);
+#endif
+    oqsx_key_free(ret);
     return NULL;
 }
 
@@ -1192,7 +1238,9 @@ void oqsx_key_free(OQSX_KEY *key) {
     if (refcnt == 0)
         atomic_thread_fence(memory_order_acquire);
 #else
-    CRYPTO_atomic_add(&key->references, -1, &refcnt, key->lock);
+    /* Never act on an indeterminate count if the lock operation fails. */
+    if (!CRYPTO_atomic_add(&key->references, -1, &refcnt, key->lock))
+        return;
 #endif
 
     OQS_KEY_PRINTF3("%p:%4d:OQSX_KEY\n", (void *)key, refcnt);
@@ -1232,12 +1280,15 @@ void oqsx_key_free(OQSX_KEY *key) {
 int oqsx_key_up_ref(OQSX_KEY *key) {
     int refcnt;
 
+    if (key == NULL)
+        return 0;
 #ifndef OQS_PROVIDER_NOATOMIC
     refcnt =
         atomic_fetch_add_explicit(&key->references, 1, memory_order_relaxed) +
         1;
 #else
-    CRYPTO_atomic_add(&key->references, 1, &refcnt, key->lock);
+    if (!CRYPTO_atomic_add(&key->references, 1, &refcnt, key->lock))
+        return 0;
 #endif
 
     OQS_KEY_PRINTF3("%p:%4d:OQSX_KEY\n", (void *)key, refcnt);

@@ -35,11 +35,83 @@
     fprintf(stderr, a, b, c)
 #endif // NDEBUG
 
+/* Process-lifetime, bounded runtime-filter state. Never freed by one provider
+ * instance while another instance may still hold pointers into its tables. */
 static int rt_algo_filter_enabled = 0;
-
 static STACK_OF(OPENSSL_STRING) *rt_disabled_algs = NULL;
-STACK_OF(OPENSSL_STRING) * oqsprov_get_rt_disabled_algs() {
-    return rt_disabled_algs;
+static CRYPTO_ONCE rt_lock_once = CRYPTO_ONCE_STATIC_INIT;
+static CRYPTO_RWLOCK *rt_lock = NULL;
+static CRYPTO_ONCE oqs_config_once = CRYPTO_ONCE_STATIC_INIT;
+static int oqs_config_ok = 0;
+static CRYPTO_ONCE oqs_registration_once = CRYPTO_ONCE_STATIC_INIT;
+static CRYPTO_RWLOCK *oqs_registration_lock = NULL;
+
+static void oqsprov_rt_lock_init(void) {
+    rt_lock = CRYPTO_THREAD_lock_new();
+}
+
+static void oqsprov_registration_lock_init(void) {
+    oqs_registration_lock = CRYPTO_THREAD_lock_new();
+}
+
+int oqsprov_read_lock(void) {
+    return CRYPTO_THREAD_run_once(&rt_lock_once, oqsprov_rt_lock_init)
+        && rt_lock != NULL && CRYPTO_THREAD_read_lock(rt_lock);
+}
+
+int oqsprov_write_lock(void) {
+    return CRYPTO_THREAD_run_once(&rt_lock_once, oqsprov_rt_lock_init)
+        && rt_lock != NULL && CRYPTO_THREAD_write_lock(rt_lock);
+}
+
+void oqsprov_unlock(void) {
+    if (rt_lock != NULL)
+        CRYPTO_THREAD_unlock(rt_lock);
+}
+
+static int algname_strcmp(const char *const *a, const char *const *b) {
+    return strcmp(*a, *b);
+}
+
+static int oqsprov_rt_filter_enabled(void) {
+    int enabled = 1; /* Fail closed if the lock cannot be initialized. */
+
+    if (!oqsprov_read_lock())
+        return enabled;
+    enabled = rt_algo_filter_enabled;
+    CRYPTO_THREAD_unlock(rt_lock);
+    return enabled;
+}
+
+int oqsprov_alg_disabled(const char *name) {
+    int disabled = 1; /* Do not advertise an algorithm after a lock failure. */
+
+    if (name == NULL || !oqsprov_read_lock())
+        return disabled;
+    disabled = rt_disabled_algs != NULL
+        && sk_OPENSSL_STRING_find(rt_disabled_algs, (char *)name) >= 0;
+    CRYPTO_THREAD_unlock(rt_lock);
+    return disabled;
+}
+
+static int oqs_disable_alg(const char *name) {
+    int ret = 0;
+
+    if (name == NULL || *name == '\0' || !oqsprov_write_lock())
+        return 0;
+    if (rt_disabled_algs == NULL)
+        rt_disabled_algs = sk_OPENSSL_STRING_new(algname_strcmp);
+    if (rt_disabled_algs != NULL) {
+        if (sk_OPENSSL_STRING_find(rt_disabled_algs, (char *)name) >= 0) {
+            rt_algo_filter_enabled = 1;
+            ret = 1;
+        } else if (sk_OPENSSL_STRING_push(rt_disabled_algs, (char *)name) > 0) {
+            rt_algo_filter_enabled = 1;
+            ret = 1;
+        }
+    }
+    CRYPTO_THREAD_unlock(rt_lock);
+    return ret;
 }
 
 /*
@@ -544,6 +616,13 @@ int oqs_patch_oids(void) {
     return 1;
 }
 
+static void oqs_patch_config_once(void) {
+    /* Environment overrides are process configuration, not per-instance state.
+     * Apply them once so concurrent provider loads cannot rewrite live OIDs. */
+    OQS_init();
+    oqs_config_ok = oqs_patch_codepoints() && oqs_patch_oids();
+}
+
 #define SIGALG(NAMES, SECBITS, FUNC)                                           \
     {                                                                          \
         NAMES, "provider=oqsprovider,oqsprovider.security_bits=" #SECBITS "",  \
@@ -568,10 +647,6 @@ int oqs_patch_oids(void) {
     {"" #NAMES "",                                                             \
      "provider=oqsprovider,oqsprovider.security_bits=" #SECBITS "",            \
      oqs_##HYBTYPE##_##NAMES##_keymgmt_functions},
-
-/* Functions provided by the core */
-static OSSL_FUNC_core_gettable_params_fn *c_gettable_params = NULL;
-static OSSL_FUNC_core_get_params_fn *c_get_params = NULL;
 
 /* Parameters we provide to the core */
 static const OSSL_PARAM oqsprovider_param_types[] = {
@@ -1124,39 +1199,54 @@ static int oqsprovider_get_params(void *provctx, OSSL_PARAM params[]) {
     return 1;
 }
 
-int cnt_rt_disabled(const OSSL_ALGORITHM orig[], int len) {
-    int dcnt = 0;
+static const OSSL_ALGORITHM *oqsprov_filter_algs(const OSSL_ALGORITHM *algs,
+                                                 size_t len,
+                                                 OSSL_ALGORITHM **filtered) {
+    OSSL_ALGORITHM *copy = NULL;
+    size_t i, kept = 0;
 
-    for (int i = 0; i < len - 1; i++)
-        if (sk_OPENSSL_STRING_find(rt_disabled_algs,
-                                   (char *)orig[i].algorithm_names) >= 0)
-            dcnt++;
-    return dcnt;
+    if (algs == NULL || len == 0 || filtered == NULL)
+        return NULL;
+    if (!oqsprov_write_lock())
+        return NULL;
+    if (!rt_algo_filter_enabled) {
+        CRYPTO_THREAD_unlock(rt_lock);
+        return algs;
+    }
+    if (*filtered != NULL) {
+        copy = *filtered;
+        goto end;
+    }
+    /* OPENSSL_calloc also zeroes the mandatory terminating entry and checks
+     * the allocation-size overflow. Only real entries are inspected. */
+    copy = OPENSSL_calloc(len, sizeof(*copy));
+    if (copy == NULL)
+        goto end;
+    for (i = 0; i + 1 < len && algs[i].algorithm_names != NULL; i++) {
+        if (rt_disabled_algs == NULL
+            || sk_OPENSSL_STRING_find(rt_disabled_algs,
+                                      (char *)algs[i].algorithm_names) < 0)
+            copy[kept++] = algs[i];
+    }
+    copy[kept].algorithm_names = NULL;
+    copy[kept].property_definition = NULL;
+    copy[kept].implementation = NULL;
+    copy[kept].algorithm_description = NULL;
+    *filtered = copy;
+
+end:
+    CRYPTO_THREAD_unlock(rt_lock);
+    return copy;
 }
 
 #define FILTERED_ALGS(algs)                                                    \
-    if (!rt_algo_filter_enabled)                                               \
-        return algs;                                                           \
-    d_algs = cnt_rt_disabled(algs, OSSL_NELEM(algs));                          \
-    if (algs##_rt == NULL) {                                                   \
-        algs##_rt = OPENSSL_malloc(sizeof(OSSL_ALGORITHM) *                    \
-                                   (OSSL_NELEM(algs) - d_algs));               \
-        n_cnt = 0;                                                             \
-        for (int i = 0; i < OSSL_NELEM(algs); i++) {                           \
-            if (sk_OPENSSL_STRING_find(rt_disabled_algs,                       \
-                                       (char *)algs[i].algorithm_names) < 0) { \
-                *(algs##_rt + n_cnt) = algs[i];                                \
-                n_cnt++;                                                       \
-            }                                                                  \
-        }                                                                      \
-    }                                                                          \
-    return algs##_rt
+    return oqsprov_filter_algs(algs, OSSL_NELEM(algs), &algs##_rt)
 
 static const OSSL_ALGORITHM *oqsprovider_query(void *provctx, int operation_id,
                                                int *no_cache) {
-    int d_algs, n_cnt;
     // do not cache when rt algo filter is enabled
-    *no_cache = rt_algo_filter_enabled;
+    if (no_cache != NULL)
+        *no_cache = oqsprov_rt_filter_enabled();
 
     switch (operation_id) {
     case OSSL_OP_SIGNATURE:
@@ -1180,19 +1270,8 @@ static const OSSL_ALGORITHM *oqsprovider_query(void *provctx, int operation_id,
 
 static void oqsprovider_teardown(void *provctx) {
     oqsx_freeprovctx((PROV_OQS_CTX *)provctx);
-    OPENSSL_free(oqsprovider_signatures_rt);
-    oqsprovider_signatures_rt = NULL;
-    OPENSSL_free(oqsprovider_asym_kems_rt);
-    oqsprovider_asym_kems_rt = NULL;
-    OPENSSL_free(oqsprovider_keymgmt_rt);
-    oqsprovider_keymgmt_rt = NULL;
-    OPENSSL_free(oqsprovider_encoder_rt);
-    oqsprovider_encoder_rt = NULL;
-    OPENSSL_free(oqsprovider_decoder_rt);
-    oqsprovider_decoder_rt = NULL;
-    sk_OPENSSL_STRING_free(rt_disabled_algs);
-    rt_disabled_algs = NULL;
-    OQS_destroy();
+    /* Global tables and liboqs deliberately survive individual teardown. They
+     * are bounded, shared by all provider instances, and reclaimed on unload. */
 }
 
 /* Functions we provide to the core */
@@ -1212,10 +1291,6 @@ static const OSSL_DISPATCH oqsprovider_dispatch_table[] = {
 #define OQS_PROVIDER_ENTRYPOINT_NAME OSSL_provider_init
 #endif // ifdef OQS_PROVIDER_STATIC
 
-static int algname_strcmp(const char *const *a, const char *const *b) {
-    return strcmp(*a, *b);
-}
-
 #if !defined(OQS_PROVIDER_STATIC) && !defined(_WIN32)
 /*
  * The provider entrypoint is the only symbol that must to be exported, all
@@ -1232,26 +1307,23 @@ int OQS_PROVIDER_ENTRYPOINT_NAME(const OSSL_CORE_HANDLE *handle,
     OSSL_FUNC_core_obj_create_fn *c_obj_create = NULL;
 
     OSSL_FUNC_core_obj_add_sigid_fn *c_obj_add_sigid = NULL;
-    BIO_METHOD *corebiometh;
+    OSSL_FUNC_core_gettable_params_fn *c_gettable_params = NULL;
+    OSSL_FUNC_core_get_params_fn *c_get_params = NULL;
+    BIO_METHOD *corebiometh = NULL;
     OSSL_LIB_CTX *libctx = NULL;
-    int i, rc = 0;
-    char *opensslv;
+    int i, rc = 0, registration_locked = 0;
+    char *opensslv = NULL;
     const char *ossl_versionp = NULL;
     OSSL_PARAM version_request[] = {{"openssl-version", OSSL_PARAM_UTF8_PTR,
-                                     &opensslv, sizeof(&opensslv), 0},
+                                     &opensslv, sizeof(opensslv), 0},
                                     {NULL, 0, NULL, 0, 0}};
-    if (!rt_disabled_algs)
-        rt_disabled_algs = sk_OPENSSL_STRING_new(algname_strcmp);
 
-    OQS_init();
-
-    if (!oqs_prov_bio_from_dispatch(in))
-        goto end_init;
-
-    if (!oqs_patch_codepoints())
-        goto end_init;
-
-    if (!oqs_patch_oids())
+    if (handle == NULL || in == NULL || out == NULL || provctx == NULL)
+        return 0;
+    *out = NULL;
+    *provctx = NULL;
+    if (!CRYPTO_THREAD_run_once(&oqs_config_once, oqs_patch_config_once)
+        || !oqs_config_ok || !oqs_prov_bio_from_dispatch(in))
         goto end_init;
 
     for (; in->function_id != 0; in++) {
@@ -1280,9 +1352,19 @@ int OQS_PROVIDER_ENTRYPOINT_NAME(const OSSL_CORE_HANDLE *handle,
 
     // we need to know the version of the calling core to activate
     // suitable bug workarounds
-    if (c_get_params(handle, version_request)) {
-        ossl_versionp = *(void **)version_request[0].data;
-    }
+    if (!c_get_params(handle, version_request) || opensslv == NULL)
+        goto end_init;
+    ossl_versionp = opensslv;
+
+    /* The core's object and signature-ID registration is process-global.
+     * Serialize the complete registration sequence, not just individual calls;
+     * concurrent callbacks otherwise observe partially registered mappings. */
+    if (!CRYPTO_THREAD_run_once(&oqs_registration_once,
+                                oqsprov_registration_lock_init)
+        || oqs_registration_lock == NULL
+        || !CRYPTO_THREAD_write_lock(oqs_registration_lock))
+        goto end_init;
+    registration_locked = 1;
 
     // insert all OIDs to the global objects list
     for (i = 0; i < OQS_OID_CNT; i += 2) {
@@ -1295,8 +1377,6 @@ int OQS_PROVIDER_ENTRYPOINT_NAME(const OSSL_CORE_HANDLE *handle,
             if (!c_obj_create(handle, oqs_oid_alg_list[i],
                               oqs_oid_alg_list[i + 1],
                               oqs_oid_alg_list[i + 1])) {
-                OQS_PROV_PRINTF2("error registering NID for %s\n",
-                                 oqs_oid_alg_list[i + 1]);
                 id_ok = 0;
                 goto end_for;
             }
@@ -1341,10 +1421,8 @@ int OQS_PROVIDER_ENTRYPOINT_NAME(const OSSL_CORE_HANDLE *handle,
                 goto end_init;
             }
         end_for:
-            if (!id_ok) {
-                sk_OPENSSL_STRING_push(rt_disabled_algs,
-                                       (char *)(oqs_oid_alg_list[i + 1]));
-            }
+            if (!id_ok && !oqs_disable_alg(oqs_oid_alg_list[i + 1]))
+                goto end_init;
         }
     }
 
@@ -1357,112 +1435,40 @@ int OQS_PROVIDER_ENTRYPOINT_NAME(const OSSL_CORE_HANDLE *handle,
     // code
     ///// OQS_TEMPLATE_FRAGMENT_DISABLE_OSSL_ALGS_START
 
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "mldsa44");
-    }
+#define OQS_DISABLE_FOR_NATIVE_OPENSSL(name)                                   \
+    do {                                                                       \
+        if (strcmp("3.5.0", ossl_versionp) <= 0 && !oqs_disable_alg(name))      \
+            goto end_init;                                                     \
+    } while (0)
 
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "mldsa65");
-    }
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("mldsa44");
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("mldsa65");
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("mldsa87");
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("slhdsasha2128s");
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("slhdsasha2128f");
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("slhdsasha2192s");
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("slhdsasha2192f");
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("slhdsasha2256s");
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("slhdsasha2256f");
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("slhdsashake128s");
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("slhdsashake128f");
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("slhdsashake192s");
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("slhdsashake192f");
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("slhdsashake256s");
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("slhdsashake256f");
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("mlkem512");
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("mlkem768");
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("X25519MLKEM768");
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("SecP256r1MLKEM768");
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("mlkem1024");
+    OQS_DISABLE_FOR_NATIVE_OPENSSL("SecP384r1MLKEM1024");
 
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "mldsa87");
-    }
-
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "slhdsasha2128s");
-    }
-
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "slhdsasha2128f");
-    }
-
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "slhdsasha2192s");
-    }
-
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "slhdsasha2192f");
-    }
-
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "slhdsasha2256s");
-    }
-
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "slhdsasha2256f");
-    }
-
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "slhdsashake128s");
-    }
-
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "slhdsashake128f");
-    }
-
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "slhdsashake192s");
-    }
-
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "slhdsashake192f");
-    }
-
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "slhdsashake256s");
-    }
-
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "slhdsashake256f");
-    }
-
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "mlkem512");
-    }
-
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "mlkem768");
-    }
-
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "X25519MLKEM768");
-    }
-
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "SecP256r1MLKEM768");
-    }
-
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "mlkem1024");
-    }
-
-    if (strcmp("3.5.0", ossl_versionp) <= 0) {
-        rt_algo_filter_enabled = 1;
-        sk_OPENSSL_STRING_push(rt_disabled_algs, "SecP384r1MLKEM1024");
-    }
+#undef OQS_DISABLE_FOR_NATIVE_OPENSSL
 
     ///// OQS_TEMPLATE_FRAGMENT_DISABLE_OSSL_ALGS_END
+
+    CRYPTO_THREAD_unlock(oqs_registration_lock);
+    registration_locked = 0;
 
     // output disabled algs:
     /*
@@ -1497,6 +1503,8 @@ int OQS_PROVIDER_ENTRYPOINT_NAME(const OSSL_CORE_HANDLE *handle,
     rc = 1;
 
 end_init:
+    if (registration_locked)
+        CRYPTO_THREAD_unlock(oqs_registration_lock);
     if (!rc) {
         if (ossl_versionp) {
             OQS_PROV_PRINTF2(
@@ -1504,12 +1512,15 @@ end_init:
                 ossl_versionp);
         } else
             OQS_PROV_PRINTF("oqsprovider init failed for OpenSSL\n");
-        if (libctx)
-            OSSL_LIB_CTX_free(libctx);
-        if (provctx && *provctx) {
+        if (*provctx != NULL) {
             oqsprovider_teardown(*provctx);
             *provctx = NULL;
+        } else {
+            /* oqsx_newprovctx() takes ownership only on success. */
+            BIO_meth_free(corebiometh);
+            OSSL_LIB_CTX_free(libctx);
         }
+        *out = NULL;
     }
     return rc;
 }

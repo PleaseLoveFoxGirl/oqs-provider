@@ -26,7 +26,23 @@
 #define OSSL_MAX_PROPQUERY_SIZE 256 /* Property query strings */
 
 static int use_sign_verify_message_api = 0;
-void oqs_sig_activate_message_api(void) { use_sign_verify_message_api = 1; }
+
+void oqs_sig_activate_message_api(void) {
+    if (oqsprov_write_lock()) {
+        use_sign_verify_message_api = 1;
+        oqsprov_unlock();
+    }
+}
+
+int oqs_sig_uses_message_api(void) {
+    int enabled = 0;
+
+    if (!oqsprov_read_lock())
+        return 0;
+    enabled = use_sign_verify_message_api;
+    oqsprov_unlock();
+    return enabled;
+}
 
 #ifdef NDEBUG
 #define OQS_SIG_PRINTF(a)
@@ -289,11 +305,11 @@ static int oqs_sig_sign_directly(void *vpoqs_sigctx, unsigned char *sig,
 
         /* delete the following line if using unconditional hash:
          *  if (poqs_sigctx->operation == EVP_PKEY_OP_SIGNMSG ||
-                !use_sign_verify_message_api) {
+                !oqs_sig_uses_message_api()) {
          */
 #if (OPENSSL_VERSION_PREREQ(3, 4))
         if (poqs_sigctx->operation == EVP_PKEY_OP_SIGNMSG ||
-            !use_sign_verify_message_api) {
+            !oqs_sig_uses_message_api()) {
 #endif
             const EVP_MD *classical_md;
             int digest_len;
@@ -467,11 +483,11 @@ static int oqs_sig_verify_directly(void *vpoqs_sigctx, const unsigned char *sig,
 
         /* same as with sign: delete if unconditional hashing to be used:
          * if (poqs_sigctx->operation == EVP_PKEY_OP_VERIFYMSG ||
-                !use_sign_verify_message_api) {
+                !oqs_sig_uses_message_api()) {
          */
 #if (OPENSSL_VERSION_PREREQ(3, 4))
         if (poqs_sigctx->operation == EVP_PKEY_OP_VERIFYMSG ||
-            !use_sign_verify_message_api) {
+            !oqs_sig_uses_message_api()) {
 #endif
             switch (oqs_key->claimed_nist_level) {
             case 1:
