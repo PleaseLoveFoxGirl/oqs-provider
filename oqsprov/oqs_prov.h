@@ -20,6 +20,7 @@
 #include <openssl/core_names.h>
 #include <openssl/e_os2.h>
 #include <openssl/opensslconf.h>
+#include <stdint.h>
 
 #define OQS_PROVIDER_VERSION_STR OQSPROVIDER_VERSION_TEXT
 
@@ -56,6 +57,23 @@
     "hybrid_classical_" OSSL_PKEY_PARAM_PRIV_KEY
 #define OQS_HYBRID_PKEY_PARAM_PQ_PUB_KEY "hybrid_pq_" OSSL_PKEY_PARAM_PUB_KEY
 #define OQS_HYBRID_PKEY_PARAM_PQ_PRIV_KEY "hybrid_pq_" OSSL_PKEY_PARAM_PRIV_KEY
+
+/* Keep one representable byte unavailable to every provider-owned size. */
+static inline int oqs_size_add(size_t left, size_t right, size_t *result) {
+    if (result == NULL || left > SIZE_MAX - 1 || right > SIZE_MAX - 1 - left)
+        return 0;
+    *result = left + right;
+    return 1;
+}
+
+static inline int oqs_size_mul(size_t left, size_t right, size_t *result) {
+    if (result == NULL || left > SIZE_MAX - 1 || right > SIZE_MAX - 1)
+        return 0;
+    if (left != 0 && right > (SIZE_MAX - 1) / left)
+        return 0;
+    *result = left * right;
+    return 1;
+}
 
 /* Internal process-lifetime registry locking; no provider callback is invoked
  * while these short critical sections are held. */

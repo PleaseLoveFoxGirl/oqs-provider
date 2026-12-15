@@ -87,6 +87,68 @@ end:
     return ok;
 }
 
+static int native_pqc_coexistence(void) {
+#if OPENSSL_VERSION_PREREQ(3, 5)
+    OSSL_LIB_CTX *libctx = NULL;
+    OSSL_PROVIDER *base = NULL, *oqs = NULL;
+    EVP_KEM *native_kem = NULL, *oqs_kem = NULL;
+    EVP_SIGNATURE *native_sig = NULL, *oqs_sig = NULL;
+    int ok = 0;
+
+    libctx = OSSL_LIB_CTX_new();
+    if (libctx == NULL)
+        goto end;
+#ifdef OQS_PROVIDER_STATIC
+    if (!OSSL_PROVIDER_add_builtin(libctx, modulename, oqs_provider_init))
+        goto end;
+#else
+    if (!OSSL_LIB_CTX_load_config(libctx, configfile))
+        goto end;
+#endif
+    base = OSSL_PROVIDER_load(libctx, "default");
+    oqs = OSSL_PROVIDER_load(libctx, modulename);
+    if (base == NULL || oqs == NULL)
+        goto end;
+
+    native_kem = EVP_KEM_fetch(libctx, "ML-KEM-768", "provider=default");
+    native_sig =
+        EVP_SIGNATURE_fetch(libctx, "ML-DSA-44", "provider=default");
+    if (native_kem == NULL || native_sig == NULL) {
+        fprintf(stderr, "Default provider did not expose native ML-KEM/ML-DSA\n");
+        goto end;
+    }
+
+    oqs_kem = EVP_KEM_fetch(libctx, "mlkem768", OQSPROV_PROPQ);
+    if (oqs_kem != NULL) {
+        fprintf(stderr, "oqsprovider unexpectedly exposed native ML-KEM-768\n");
+        goto end;
+    }
+    ERR_clear_error();
+    oqs_sig = EVP_SIGNATURE_fetch(libctx, "mldsa44", OQSPROV_PROPQ);
+    if (oqs_sig != NULL) {
+        fprintf(stderr, "oqsprovider unexpectedly exposed native ML-DSA-44\n");
+        goto end;
+    }
+    ERR_clear_error();
+    ok = 1;
+end:
+    if (!ok)
+        ERR_print_errors_fp(stderr);
+    EVP_KEM_free(native_kem);
+    EVP_KEM_free(oqs_kem);
+    EVP_SIGNATURE_free(native_sig);
+    EVP_SIGNATURE_free(oqs_sig);
+    if (oqs != NULL && !OSSL_PROVIDER_unload(oqs))
+        ok = 0;
+    if (base != NULL && !OSSL_PROVIDER_unload(base))
+        ok = 0;
+    OSSL_LIB_CTX_free(libctx);
+    return ok;
+#else
+    return 1;
+#endif
+}
+
 static int worker_body(void) {
     int i;
     for (i = 0; i < TEST_ROUNDS; i++)
@@ -113,7 +175,7 @@ int main(int argc, char **argv) {
         return 2;
     modulename = argv[1];
     configfile = argv[2];
-    if (!registration_roundtrip())
+    if (!registration_roundtrip() || !native_pqc_coexistence())
         return 1;
 #ifdef _WIN32
     HANDLE threads[TEST_THREADS];
@@ -154,7 +216,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Concurrent provider registration/fetch test failed\n");
         return 1;
     }
-    printf("Provider registration: sequential retry and %d concurrent roundtrips passed\n",
+    printf("Provider registration: native PQC coexistence, sequential retry, "
+           "and %d concurrent hybrid KEM roundtrips passed\n",
            TEST_THREADS * TEST_ROUNDS);
     return 0;
 }

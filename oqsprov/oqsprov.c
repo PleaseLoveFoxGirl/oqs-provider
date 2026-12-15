@@ -10,6 +10,7 @@
 #include <openssl/core.h>
 #include <openssl/core_dispatch.h>
 #include <openssl/core_names.h>
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/objects.h>
 #include <openssl/params.h>
@@ -18,6 +19,10 @@
 #include <string.h>
 
 #include "oqs_prov.h"
+
+#define OQS_OPENSSL_VERSION_3_1_0 0x30100000L
+#define OQS_OPENSSL_VERSION_3_4_0 0x30400000L
+#define OQS_OPENSSL_VERSION_3_5_0 0x30500000L
 
 #ifdef NDEBUG
 #define OQS_PROV_PRINTF(a)
@@ -1314,6 +1319,7 @@ int OQS_PROVIDER_ENTRYPOINT_NAME(const OSSL_CORE_HANDLE *handle,
     int i, rc = 0, registration_locked = 0;
     char *opensslv = NULL;
     const char *ossl_versionp = NULL;
+    unsigned long openssl_version_num = 0;
     OSSL_PARAM version_request[] = {{"openssl-version", OSSL_PARAM_UTF8_PTR,
                                      &opensslv, sizeof(opensslv), 0},
                                     {NULL, 0, NULL, 0, 0}};
@@ -1355,6 +1361,7 @@ int OQS_PROVIDER_ENTRYPOINT_NAME(const OSSL_CORE_HANDLE *handle,
     if (!c_get_params(handle, version_request) || opensslv == NULL)
         goto end_init;
     ossl_versionp = opensslv;
+    openssl_version_num = OpenSSL_version_num();
 
     /* The core's object and signature-ID registration is process-global.
      * Serialize the complete registration sequence, not just individual calls;
@@ -1386,7 +1393,7 @@ int OQS_PROVIDER_ENTRYPOINT_NAME(const OSSL_CORE_HANDLE *handle,
              * Not testing for errors is intentional.
              * At least one core version hangs up; so don't do this there:
              */
-            if (strcmp("3.1.0", ossl_versionp)) {
+            if (openssl_version_num != OQS_OPENSSL_VERSION_3_1_0) {
                 ERR_set_mark();
                 OBJ_create(oqs_oid_alg_list[i], oqs_oid_alg_list[i + 1],
                            oqs_oid_alg_list[i + 1]);
@@ -1427,7 +1434,7 @@ int OQS_PROVIDER_ENTRYPOINT_NAME(const OSSL_CORE_HANDLE *handle,
     }
 
     // OpenSSL 3.4.0 onwards includes sign/verify message API
-    if (strcmp("3.4.0", ossl_versionp) <= 0) {
+    if (openssl_version_num >= OQS_OPENSSL_VERSION_3_4_0) {
         oqs_sig_activate_message_api();
     }
 
@@ -1437,7 +1444,8 @@ int OQS_PROVIDER_ENTRYPOINT_NAME(const OSSL_CORE_HANDLE *handle,
 
 #define OQS_DISABLE_FOR_NATIVE_OPENSSL(name)                                   \
     do {                                                                       \
-        if (strcmp("3.5.0", ossl_versionp) <= 0 && !oqs_disable_alg(name))      \
+        if (openssl_version_num >= OQS_OPENSSL_VERSION_3_5_0                   \
+            && !oqs_disable_alg(name))                                         \
             goto end_init;                                                     \
     } while (0)
 

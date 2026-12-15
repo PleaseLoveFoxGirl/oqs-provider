@@ -67,6 +67,8 @@ static void oqs_kem_freectx(void *vpkemctx) {
     PROV_OQSKEM_CTX *pkemctx = (PROV_OQSKEM_CTX *)vpkemctx;
 
     OQS_KEM_PRINTF("OQS KEM provider called: freectx\n");
+    if (pkemctx == NULL)
+        return;
     oqsx_key_free(pkemctx->kem);
     OPENSSL_free(pkemctx);
 }

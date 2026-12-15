@@ -274,7 +274,10 @@ static int oqs_sig_sign_directly(void *vpoqs_sigctx, unsigned char *sig,
 
     if (is_hybrid) {
         actual_classical_sig_len = oqsxkey->evp_info->length_signature;
-        max_sig_len += (SIZE_OF_UINT32 + actual_classical_sig_len);
+        if (!oqs_size_add(SIZE_OF_UINT32, actual_classical_sig_len,
+                          &classical_sig_len)
+            || !oqs_size_add(max_sig_len, classical_sig_len, &max_sig_len))
+            return rv;
     }
 
     if (sig == NULL) {
@@ -363,7 +366,9 @@ static int oqs_sig_sign_directly(void *vpoqs_sigctx, unsigned char *sig,
             goto endsign;
         }
         ENCODE_UINT32(sig, actual_classical_sig_len);
-        classical_sig_len = SIZE_OF_UINT32 + actual_classical_sig_len;
+        if (!oqs_size_add(SIZE_OF_UINT32, actual_classical_sig_len,
+                          &classical_sig_len))
+            goto endsign;
         index += classical_sig_len;
     }
 
@@ -381,7 +386,8 @@ static int oqs_sig_sign_directly(void *vpoqs_sigctx, unsigned char *sig,
         goto endsign;
     }
 
-    *siglen = classical_sig_len + oqs_sig_len;
+    if (!oqs_size_add(classical_sig_len, oqs_sig_len, siglen))
+        goto endsign;
     OQS_SIG_PRINTF2("OQS SIG provider: signing completes with size %ld\n",
                     *siglen);
     rv = 1; /* success */
@@ -653,19 +659,24 @@ static int oqs_sig_digest_verify_init(void *vpoqs_sigctx, const char *mdname,
 
 static int oqs_sig_collect_data(PROV_OQSSIG_CTX *poqs_sigctx,
                                 const unsigned char *data, size_t datalen) {
+    size_t newsize;
+
+    if (poqs_sigctx == NULL || (data == NULL && datalen != 0)
+        || !oqs_size_add(poqs_sigctx->mdsize, datalen, &newsize))
+        return 0;
     if (poqs_sigctx->mddata) {
         unsigned char *newdata =
-            OPENSSL_realloc(poqs_sigctx->mddata, poqs_sigctx->mdsize + datalen);
+            OPENSSL_realloc(poqs_sigctx->mddata, newsize);
         if (newdata == NULL)
             return 0;
         memcpy(newdata + poqs_sigctx->mdsize, data, datalen);
         poqs_sigctx->mddata = newdata;
-        poqs_sigctx->mdsize += datalen;
+        poqs_sigctx->mdsize = newsize;
     } else { // simple alloc and copy
-        poqs_sigctx->mddata = OPENSSL_malloc(datalen);
+        poqs_sigctx->mddata = OPENSSL_malloc(newsize);
         if (poqs_sigctx->mddata == NULL)
             return 0;
-        poqs_sigctx->mdsize = datalen;
+        poqs_sigctx->mdsize = newsize;
         memcpy(poqs_sigctx->mddata, data, poqs_sigctx->mdsize);
     }
     OQS_SIG_PRINTF2("OQS SIG provider: oqs_sig_collect_data collected "

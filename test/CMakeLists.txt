@@ -15,6 +15,7 @@ add_test(
           "oqsprovider"
           "${CMAKE_SOURCE_DIR}/test/oqs.cnf"
 )
+
 # openssl under MSVC seems to have a bug registering NIDs:
 # It only works when setting OPENSSL_CONF, not when loading the same cnf file:
 if (MSVC)
@@ -182,9 +183,20 @@ set_tests_properties(oqs_registration PROPERTIES
   TIMEOUT 300
 )
 
+add_executable(oqs_test_abellian oqs_test_abellian.c oqs_abellian.c)
+target_link_libraries(oqs_test_abellian PRIVATE ${OPENSSL_CRYPTO_LIBRARY} ${REQ_LIBS_T})
+add_test(NAME oqs_abellian COMMAND oqs_test_abellian)
+
+add_executable(oqs_test_memory oqs_test_memory.c ../oqsprov/oqs_memory.c)
+target_include_directories(oqs_test_memory PRIVATE "../oqsprov")
+target_link_libraries(oqs_test_memory PRIVATE ${OPENSSL_CRYPTO_LIBRARY} ${REQ_LIBS_T})
+add_test(NAME oqs_memory COMMAND oqs_test_memory)
+
 if (OQS_PROVIDER_BUILD_STATIC)
   targets_set_static_provider(oqs_test_signatures
     oqs_test_registration
+    oqs_test_abellian
+    oqs_test_memory
     oqs_test_kems
     oqs_test_libctx
     oqs_test_groups

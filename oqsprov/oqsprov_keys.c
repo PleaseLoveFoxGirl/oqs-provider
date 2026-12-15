@@ -15,9 +15,11 @@
 #include <openssl/params.h>
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
+#include <limits.h>
 #include <string.h>
 
 #include "oqs_prov.h"
+#include "oqs_memory.h"
 
 #ifdef NDEBUG
 #define OQS_KEY_PRINTF(a)
@@ -805,8 +807,11 @@ static OQSX_KEY *oqsx_key_op(const X509_ALGOR *palg, const unsigned char *p,
             size_t expected_pq_privkey_len =
                 key->oqsx_provider_ctx.oqsx_qs_ctx.kem->length_secret_key;
 #ifndef NOPUBKEY_IN_PRIVKEY
-            expected_pq_privkey_len +=
-                key->oqsx_provider_ctx.oqsx_qs_ctx.kem->length_public_key;
+            if (!oqs_size_add(
+                    expected_pq_privkey_len,
+                    key->oqsx_provider_ctx.oqsx_qs_ctx.kem->length_public_key,
+                    &expected_pq_privkey_len))
+                goto err_key_op;
 #endif
             if (plen > (SIZE_OF_UINT32 + expected_pq_privkey_len)) {
                 size_t max_classical_privkey_len =
@@ -836,12 +841,16 @@ static OQSX_KEY *oqsx_key_op(const X509_ALGOR *palg, const unsigned char *p,
                             "unexpected length %d vs %d\n",
                             plen, (int)(actualprivkeylen));
 #else
-        if (actualprivkeylen + oqsx_key_get_oqs_public_key_len(key) != plen) {
+        size_t expected_private_encoding_len;
+        if (!oqs_size_add(actualprivkeylen,
+                          oqsx_key_get_oqs_public_key_len(key),
+                          &expected_private_encoding_len)
+            || expected_private_encoding_len != plen) {
             OQS_KEY_PRINTF3(
                 "OQSX KEY: private key with unexpected length "
                 "%d vs %d\n",
                 plen,
-                (int)(actualprivkeylen + oqsx_key_get_oqs_public_key_len(key)));
+                (int)expected_private_encoding_len);
 #endif
             ERR_raise(ERR_LIB_USER, OQSPROV_R_INVALID_ENCODING);
             goto err_key_op;
@@ -1041,7 +1050,15 @@ OQSX_KEY *oqsx_key_from_pkcs8(const PKCS8_PRIV_KEY_INFO *p8inf,
 #endif
     }
 
-    oqsx = oqsx_key_op(palg, p, plen + key_diff, KEY_OP_PRIVATE, libctx, propq);
+    size_t adjusted_plen;
+    if (!oqs_size_add((size_t)plen, (size_t)key_diff, &adjusted_plen)
+        || adjusted_plen > INT_MAX) {
+        ASN1_OCTET_STRING_free(oct);
+        ERR_raise(ERR_LIB_USER, OQSPROV_R_INVALID_SIZE);
+        return NULL;
+    }
+    oqsx = oqsx_key_op(palg, p, (int)adjusted_plen, KEY_OP_PRIVATE, libctx,
+                       propq);
     ASN1_OCTET_STRING_free(oct);
     return oqsx;
 }
@@ -1053,9 +1070,9 @@ extern const char *oqs_oid_alg_list[];
 OQSX_KEY *oqsx_key_new(OSSL_LIB_CTX *libctx, char *oqs_name, char *tls_name,
                        int primitive, const char *propq, int bit_security,
                        int alg_idx, int reverse_share) {
-    OQSX_KEY *ret =
-        OPENSSL_zalloc(sizeof(*ret)); // ensure all component pointers are NULL
+    OQSX_KEY *ret = oqs_memory_zalloc(sizeof(*ret));
     OQSX_EVP_CTX *evp_ctx = NULL;
+    size_t component_bytes;
     int ret2 = 0, i;
 
     if (ret == NULL)
@@ -1083,8 +1100,10 @@ OQSX_KEY *oqsx_key_new(OSSL_LIB_CTX *libctx, char *oqs_name, char *tls_name,
     switch (primitive) {
     case KEY_TYPE_SIG:
         ret->numkeys = 1;
-        ret->comp_privkey = OPENSSL_malloc(sizeof(void *));
-        ret->comp_pubkey = OPENSSL_malloc(sizeof(void *));
+        if (!oqs_size_mul(ret->numkeys, sizeof(void *), &component_bytes))
+            goto err;
+        ret->comp_privkey = OPENSSL_malloc(component_bytes);
+        ret->comp_pubkey = OPENSSL_malloc(component_bytes);
         ON_ERR_GOTO(!ret->comp_privkey || !ret->comp_pubkey, err);
         ret->oqsx_provider_ctx.oqsx_evp_ctx = NULL;
         ret->oqsx_provider_ctx.oqsx_qs_ctx.sig = OQS_SIG_new(oqs_name);
@@ -1105,8 +1124,10 @@ OQSX_KEY *oqsx_key_new(OSSL_LIB_CTX *libctx, char *oqs_name, char *tls_name,
         break;
     case KEY_TYPE_KEM:
         ret->numkeys = 1;
-        ret->comp_privkey = OPENSSL_malloc(sizeof(void *));
-        ret->comp_pubkey = OPENSSL_malloc(sizeof(void *));
+        if (!oqs_size_mul(ret->numkeys, sizeof(void *), &component_bytes))
+            goto err;
+        ret->comp_privkey = OPENSSL_malloc(component_bytes);
+        ret->comp_pubkey = OPENSSL_malloc(component_bytes);
         ON_ERR_GOTO(!ret->comp_privkey || !ret->comp_pubkey, err);
         ret->oqsx_provider_ctx.oqsx_evp_ctx = NULL;
         ret->oqsx_provider_ctx.oqsx_qs_ctx.kem = OQS_KEM_new(oqs_name);
@@ -1145,17 +1166,26 @@ OQSX_KEY *oqsx_key_new(OSSL_LIB_CTX *libctx, char *oqs_name, char *tls_name,
         ON_ERR_GOTO(ret2 <= 0 || !evp_ctx->keyParam || !evp_ctx->ctx, err);
 
         ret->numkeys = 2;
-        ret->comp_privkey = OPENSSL_malloc(ret->numkeys * sizeof(void *));
-        ret->comp_pubkey = OPENSSL_malloc(ret->numkeys * sizeof(void *));
+        if (!oqs_size_mul(ret->numkeys, sizeof(void *), &component_bytes))
+            goto err;
+        ret->comp_privkey = OPENSSL_malloc(component_bytes);
+        ret->comp_pubkey = OPENSSL_malloc(component_bytes);
         ON_ERR_GOTO(!ret->comp_privkey || !ret->comp_pubkey, err);
-        ret->privkeylen =
-            (ret->numkeys - 1) * SIZE_OF_UINT32 +
-            ret->oqsx_provider_ctx.oqsx_qs_ctx.kem->length_secret_key +
-            evp_ctx->evp_info->length_private_key;
-        ret->pubkeylen =
-            (ret->numkeys - 1) * SIZE_OF_UINT32 +
-            ret->oqsx_provider_ctx.oqsx_qs_ctx.kem->length_public_key +
-            evp_ctx->evp_info->length_public_key;
+        if (!oqs_size_add((ret->numkeys - 1) * SIZE_OF_UINT32,
+                          ret->oqsx_provider_ctx.oqsx_qs_ctx.kem
+                              ->length_secret_key,
+                          &ret->privkeylen)
+            || !oqs_size_add(ret->privkeylen,
+                             evp_ctx->evp_info->length_private_key,
+                             &ret->privkeylen)
+            || !oqs_size_add((ret->numkeys - 1) * SIZE_OF_UINT32,
+                             ret->oqsx_provider_ctx.oqsx_qs_ctx.kem
+                                 ->length_public_key,
+                             &ret->pubkeylen)
+            || !oqs_size_add(ret->pubkeylen,
+                             evp_ctx->evp_info->length_public_key,
+                             &ret->pubkeylen))
+            goto err;
         ret->oqsx_provider_ctx.oqsx_evp_ctx = evp_ctx;
         ret->keytype = primitive;
         ret->evp_info = evp_ctx->evp_info;
@@ -1179,17 +1209,26 @@ OQSX_KEY *oqsx_key_new(OSSL_LIB_CTX *libctx, char *oqs_name, char *tls_name,
         ON_ERR_GOTO(ret2 <= 0 || !evp_ctx->ctx, err);
 
         ret->numkeys = 2;
-        ret->comp_privkey = OPENSSL_malloc(ret->numkeys * sizeof(void *));
-        ret->comp_pubkey = OPENSSL_malloc(ret->numkeys * sizeof(void *));
+        if (!oqs_size_mul(ret->numkeys, sizeof(void *), &component_bytes))
+            goto err;
+        ret->comp_privkey = OPENSSL_malloc(component_bytes);
+        ret->comp_pubkey = OPENSSL_malloc(component_bytes);
         ON_ERR_GOTO(!ret->comp_privkey || !ret->comp_pubkey, err);
-        ret->privkeylen =
-            (ret->numkeys - 1) * SIZE_OF_UINT32 +
-            ret->oqsx_provider_ctx.oqsx_qs_ctx.sig->length_secret_key +
-            evp_ctx->evp_info->length_private_key;
-        ret->pubkeylen =
-            (ret->numkeys - 1) * SIZE_OF_UINT32 +
-            ret->oqsx_provider_ctx.oqsx_qs_ctx.sig->length_public_key +
-            evp_ctx->evp_info->length_public_key;
+        if (!oqs_size_add((ret->numkeys - 1) * SIZE_OF_UINT32,
+                          ret->oqsx_provider_ctx.oqsx_qs_ctx.sig
+                              ->length_secret_key,
+                          &ret->privkeylen)
+            || !oqs_size_add(ret->privkeylen,
+                             evp_ctx->evp_info->length_private_key,
+                             &ret->privkeylen)
+            || !oqs_size_add((ret->numkeys - 1) * SIZE_OF_UINT32,
+                             ret->oqsx_provider_ctx.oqsx_qs_ctx.sig
+                                 ->length_public_key,
+                             &ret->pubkeylen)
+            || !oqs_size_add(ret->pubkeylen,
+                             evp_ctx->evp_info->length_public_key,
+                             &ret->pubkeylen))
+            goto err;
         ret->oqsx_provider_ctx.oqsx_evp_ctx = evp_ctx;
         ret->keytype = primitive;
         ret->evp_info = evp_ctx->evp_info;
@@ -1218,7 +1257,10 @@ err:
 #ifdef OQS_PROVIDER_NOATOMIC
     if (ret != NULL && ret->lock == NULL) {
         /* Lock creation is the first fallible allocation for this object. */
-        OPENSSL_free(ret);
+        {
+            void *owned_key = ret;
+            (void)oqs_memory_release(&owned_key);
+        }
         return NULL;
     }
 #endif
@@ -1274,7 +1316,11 @@ void oqsx_key_free(OQSX_KEY *key) {
 #ifdef OQS_PROVIDER_NOATOMIC
     CRYPTO_THREAD_lock_free(key->lock);
 #endif
-    OPENSSL_free(key);
+    {
+        void *owned_key = key;
+        if (!oqs_memory_release(&owned_key))
+            OQS_KEY_PRINTF("OQSX_KEY: allocation ownership check failed\n");
+    }
 }
 
 int oqsx_key_up_ref(OQSX_KEY *key) {
@@ -1299,12 +1345,15 @@ int oqsx_key_up_ref(OQSX_KEY *key) {
 }
 
 int oqsx_key_allocate_keymaterial(OQSX_KEY *key, int include_private) {
-    int ret = 0, aux = 0;
+    int ret = 0;
+    size_t private_size;
 
-    aux = SIZE_OF_UINT32;
+    if (key == NULL
+        || !oqs_size_add(key->privkeylen, SIZE_OF_UINT32, &private_size))
+        return 1;
 
     if (!key->privkey && include_private) {
-        key->privkey = OPENSSL_secure_zalloc(key->privkeylen + aux);
+        key->privkey = OPENSSL_secure_zalloc(private_size);
         ON_ERR_SET_GOTO(!key->privkey, ret, 1, err_alloc);
     }
     if (!key->pubkey && !include_private) {

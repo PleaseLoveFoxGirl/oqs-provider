@@ -551,7 +551,11 @@ static int oqsx_pki_priv_to_der(const void *vxkey, unsigned char **pder) {
     OQS_ENC_PRINTF2("OQS ENC provider: saving privkey of length %zu\n", buflen);
     memcpy(buf, oqsxkey->privkey, privkeylen);
 #else
-    buflen = privkeylen + oqsx_key_get_oqs_public_key_len(oqsxkey);
+    if (!oqs_size_add(privkeylen, oqsx_key_get_oqs_public_key_len(oqsxkey),
+                      &buflen)) {
+        ERR_raise(ERR_LIB_USER, OQSPROV_R_INVALID_SIZE);
+        goto done;
+    }
     buf = OPENSSL_secure_malloc(buflen);
     if (buf == NULL) {
         ERR_raise(ERR_LIB_USER, ERR_R_MALLOC_FAILURE);

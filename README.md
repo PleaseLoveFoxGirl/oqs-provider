@@ -217,6 +217,39 @@ binary in OpenSSL installations with a version older than 3.5.
 This limitation might be resolved by implementing https://github.com/open-quantum-safe/oqs-provider/discussions/625.
 given sufficient interest. Contributions very welcome.
 
+## OpenSSL 3.5+ and OOA OpenSSL 4.x
+
+The provider uses numeric runtime version checks for feature gates, so later
+OpenSSL 3.x releases (including 3.6) and the OOA OpenSSL 4.2.0-dev baseline
+retain the appropriate message-signature support and native-algorithm conflict
+handling. Native ML-KEM, ML-DSA, and SLH-DSA names remain filtered from
+`oqsprovider` when the core provides those algorithms; hybrid names that are
+not native remain available from `oqsprovider`.
+
+OOA's radix-2^28 arithmetic is an internal OpenSSL implementation detail. The
+provider does not duplicate or access BN internals: its classical hybrid
+components use OpenSSL's public EVP interfaces, so their arithmetic follows
+the selected OpenSSL core implementation while preserving OpenSSL key and wire
+formats. The registration regression test exercises a P-256/ML-KEM hybrid
+roundtrip and, on OpenSSL 3.5 or later, checks that native PQ algorithms are
+fetched from the default provider rather than the OQS provider.
+
+The test suite also contains an Abelian entropy-combining and uniform finite-
+group permutation engine (`test/oqs_abellian.c`). It is intentionally not
+inserted into liboqs or OpenSSL key generation; those libraries retain control
+of DRBG/FIPS and algorithm-specific randomness contracts.
+
+Provider-owned key objects use a paired allocation header (`oqs_memory.c`):
+release validates ownership, clears the allocation, and nulls the caller's
+pointer. The page-query helper reports native page size and, on Windows,
+read/write/execute protection and large-page alignment. It is diagnostic only;
+it does not replace OpenSSL's allocator or claim portable large-page support.
+
+The companion `lib_math_security` project provides an optional bounded-memory
+Fourier/DFT preprocessing path for data sets larger than available RAM. It is
+not linked into this provider's key generation, signature, KEM, encoding, or
+randomness paths; cryptographic contracts remain owned by OpenSSL and liboqs.
+
 ## All versions
 
 A limitation present in older OpenSSL versions is the number of default groups
